@@ -1,6 +1,6 @@
 ﻿# TouchWB 五笔输入法方案功能说明
 
-> 当前版本：v2.30
+> 当前版本：v2.31
 > 原作者：空山明白、Shawx
 > 维护者：Autophotia（流萤）
 > 项目主页：https://github.com/Autophotia/TouchWubi

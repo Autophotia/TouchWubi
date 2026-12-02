@@ -170,16 +170,17 @@ local in_pin_mode = false
 --- 0 = 撤销，1-9 = 后移对应候选
 local pin_candidate_index = nil
 
----@type table | nil 本轮调序记录，用于撤销
----  { code, text, origin_position, from_position, prev_to, prev_at }
+---@type table | nil 「最后一个被压的词」及其本轮起点，只服务**功能模式**的单步撤销
+---  { code, text, origin_position }
 ---  origin_position：本轮**第一次**按键前的列表位置（撤销回这里，不是最后一步）
----  prev_to/prev_at：本轮开始前的库值快照；nil 表示本轮之前没有记录（撤销即删除）
+---  ★ 非功能模式（移动端后移链）不用它撤销，改走整轮快照 mobile_round；
+---    这里的记录只剩「功能模式按 0 时把位置键改写成目标位置」一个消费者。
 local last_adjustment = nil
 
 ---@type table | nil 「本次打码」的调序快照，用于一次撤销回初始状态（移动端数字键）
 ---  { code, snapshot = {text...}, touched = { [text] = {to, at} } }
----  ★ 与 last_adjustment 的分工：last_adjustment 只记「最后一个词、最后一段连按」，
----    按 0 只能退那一个词；用户实测「一次打码里压了两个词，按 0 只回来一个」——
+---  ★ 与 last_adjustment 的分工：last_adjustment 只记「最后一个词」，按 0 只能退那一个词，
+---    且现在仅功能模式在用；用户实测「一次打码里压了两个词，按 0 只回来一个」——
 ---    所以另存一份整轮快照：snapshot = 本次打码第一眼看到的顺序，
 ---    touched = 本轮改过的每个词，及其在本轮之前的库值（撤销时逐个还原）。
 ---  ★ 只在「同一编码、未上屏」期间有效；上屏、编码变化、非调序按键一律清空。
@@ -493,6 +494,43 @@ end
 --   的「键集合包含关系」取代 —— 条数比不出「备份里有、库里没有」，重装后库一旦有记录就会被放行。
 --   两个函数已无调用者，一并删除，避免以后有人照着它们再写回条数判据。
 
+--- 备份文件里是否带「不自动导回」标记（`/txqk` 写入的 `#/cleared`）。
+--- ★ 为什么必须只有一个判据：三处调用方（导出保护 / 自动导入 / `/txtj` 统计）原先各写一套，
+---   写法还不一致（任意行首 / 只扫文件头 / 任意行首），同一份备份可以被一处当「已作废」、
+---   另一处当「有效」—— S150 的真机事故正是这么来的：`/txdr` 恢复后标记残留，
+---   导出保护整段跳过，备份里一条库里没有的记录被新快照静默抹掉。
+--- ★ 不看行序：标记只由 rewrite_cleared_marker 写在最前面，但手改或旧版残留可能落在中间；
+---   统一按「任意行首命中」判。CRLF 下标记行是 "\r\n#/cleared"，查 "\n#/cleared" 同样命中。
+---@param content string 备份文件全文（可带 BOM）
+---@return boolean
+local function has_cleared(content)
+    if not content or content == "" then return false end
+    if content:sub(1, 3) == "\xef\xbb\xbf" then content = content:sub(4) end
+    return content:sub(1, 9) == "#/cleared" or content:find("\n#/cleared", 1, true) ~= nil
+end
+
+--- 把备份的一行拆成「类型 + 正文」，供所有读备份的地方共用。
+--- ★ 为什么需要它：M / A / v1 三种形态原先在 read_backup_key_sets、import_from_file、
+---   `/txtj` 各写一遍，比较方式还不一样（`^(%a)\t` 与 `sub(1, 2)`），改一处容易漏两处。
+--- ★ 用 TAB 比较而不是 `^(%a)\t`：v1 旧格式的行首是「码|词」，单字母编码（五笔 a = 工）
+---   首字符虽是字母，但第二个字符是 "|" 而不是 TAB，所以 "M\t" / "A\t" 比较不会误判。
+---   （旧注释写「^(%a)\t 会把 a|工 捕获成 kind=a」是错的 —— 它根本匹配不上，
+---   这类行是掉进 else 分支才被当作 v1 处理。本函数按实际字节判，勿再照那句改代码。）
+---@param line string
+---@return string|nil kind "M"（含 v1 旧格式）/ "A"；空行与注释行返回 nil
+---@return string|nil body 剥掉类型列后的正文（v1 即整行）
+local function split_backup_line(line)
+    if not line or line == "" then return nil end
+    if line:sub(1, 1) == "#" then return nil end
+    if line:sub(1, 2) == BACKUP_KIND_MANUAL .. "\t" then
+        return BACKUP_KIND_MANUAL, line:sub(3)
+    end
+    if line:sub(1, 2) == BACKUP_KIND_AUTO .. "\t" then
+        return BACKUP_KIND_AUTO, line:sub(3)
+    end
+    return BACKUP_KIND_MANUAL, line      -- v1：没有类型列，整行按手动记录处理
+end
+
 --- 读取备份文件里的「键集合」，供导出保护判据使用。
 --- ★ 为什么需要它：判据的核心问题不是「库有多少条」，而是「备份里的东西库里有没有」。
 ---   重装输入法后，库是空的、备份是满的；如果用户先打了几行字（自动调频几秒就会写记录），
@@ -514,28 +552,23 @@ local function read_backup_key_sets(schema_id)
     file:close()
     if content:sub(1, 3) == "\xef\xbb\xbf" then content = content:sub(4) end
 
+    -- 作废标记：与自动导入、/txtj 同一判据（见 has_cleared 注释）
+    result.cleared = has_cleared(content)
+
     for line in content:gmatch("[^\r\n]+") do
-        if line:sub(1, 1) == "#" then
-            if line:match("^#/cleared") then result.cleared = true end
-        elseif line ~= "" then
-            -- 新格式首列是类型字母（M / A）+ TAB；v1 旧格式没有类型列，首列直接是 码|词。
-            local kind, key = line:match("^(%a)\t([^\t]+)\t")
-            if kind == BACKUP_KIND_MANUAL then
-                result.manual[key] = true
-                result.count = result.count + 1
-            elseif kind == BACKUP_KIND_AUTO then
-                result.auto[key] = true
-                result.count = result.count + 1
-            else
-                -- ★ 判「kind 不是 M/A」而不是「kind == nil」：v1 的单字母编码行
-                --   （五笔 a = 工、o = 业 等）会被 ^(%a)\t 捕获成 kind="a"，
-                --   若按 kind == nil 分流，这类记录会被静默漏掉，判据就不再保护它们。
-                --   用「首列含 |」认 v1，与 import_from_file 的兼容口径一致。
-                local k = line:match("^([^\t]+)\t")
-                if k and k:find("|", 1, true) then
-                    result.manual[k] = true
-                    result.count = result.count + 1
+        -- M / A / v1 的行分类统一走 split_backup_line，三处读备份不再各写一遍
+        local kind, body = split_backup_line(line)
+        if kind then
+            local key = body:match("^([^\t]+)")
+            -- 键必须是「码|词」：没有 "|" 的行不是调序记录（导入侧同样会跳过），
+            -- 这里也不计入 —— 否则两边的条数会永久对不上。
+            if key and key:find("|", 1, true) then
+                if kind == BACKUP_KIND_AUTO then
+                    result.auto[key] = true
+                else
+                    result.manual[key] = true
                 end
+                result.count = result.count + 1
             end
         end
     end
@@ -699,34 +732,18 @@ local function import_from_file(db, schema_id, force)
     --   于是「清空」活不过一次重启：下次首次读写调序时又把 txt 里的记录全导回来。
     --   标记落在备份文件头（#/cleared <时间戳>），跨进程有效。
     --   /txdr 是用户显式要求恢复，传 force=true 忽略此标记。
-    --   只扫文件头部的注释行：标记一定在最前面，遇到第一条数据行就停。
-    if not force then
-        for line in content:gmatch("[^\r\n]+") do
-            if line:sub(1, 1) ~= "#" then break end
-            if line:match("^#/cleared") then return false, 0 end
-        end
-    end
+    -- ★ 判据与导出保护、/txtj 共用 has_cleared：原先这里「只扫文件头、遇数据行即停」，
+    --   另外两处「任意行首命中」，同一份备份可能被一处当作废、另一处当有效。
+    if not force and has_cleared(content) then return false, 0 end
 
     local import_count = 0
 
     -- 按行分割处理
     for line in content:gmatch("[^\r\n]+") do
-        if line == "" then goto continue end
-
-        -- 忽略系统元数据行（注释行以 # 开头）
-        if line:sub(1, 1) == "#" then goto continue end
-
-        -- ★ 2026-11-27：备份格式 v2 —— 每行第一列是类型字母（M 手动 / A 自动）。
-        --   旧备份（v1）没有类型列，第一列直接是 "码|词"，按手动记录处理，向后兼容。
-        --   判据用前两个字节：编码都是字母，不会出现 "M<TAB>" / "A<TAB>" 这种形状。
-        local line_kind = BACKUP_KIND_MANUAL
-        local body = line
-        if line:sub(1, 2) == BACKUP_KIND_MANUAL .. "\t" then
-            body = line:sub(3)
-        elseif line:sub(1, 2) == BACKUP_KIND_AUTO .. "\t" then
-            line_kind = BACKUP_KIND_AUTO
-            body = line:sub(3)
-        end
+        -- 空行、注释行、以及 M / A / v1 的类型分流统一走 split_backup_line，
+        -- 与 read_backup_key_sets、/txtj 同一判据（三处各写一遍正是 S150/S151 事故的来源）。
+        local line_kind, body = split_backup_line(line)
+        if not line_kind then goto continue end
 
         if line_kind == BACKUP_KIND_AUTO then
             -- 自动调频行：A <TAB> <码>|<词> <TAB> T<序号>
@@ -767,14 +784,22 @@ local function import_from_file(db, schema_id, force)
     return true, import_count
 end
 
---- 在备份文件头写「已作废」标记（/txqk 真清空用）。
---- 为什么不删备份：用户要的是「想恢复就手动 /txdr」，所以内容留着，只插一行标记；
+--- 重写备份文件头的「不自动导回」标记：
+---   ts 非 nil ⇒ 写入 `#/cleared\t<ts>`（`/txqk` 真清空用）；
+---   ts 为 nil ⇒ 删掉标记（`/txdr` 显式恢复成功后用）。
+--- 【为什么内容不删】用户要的是「想恢复就手动 /txdr」，所以内容留着，只插一行标记；
 ---   自动导入见到 #/cleared 会整份跳过，/txdr 传 force=true 忽略标记即可恢复。
---- 为什么不只靠 _cleared_schemas：那是纯 Lua 表，引擎重启即空，
+--- 【为什么不只靠 _cleared_schemas】那是纯 Lua 表，引擎重启即空，
 ---   于是「清空」活不过一次重启 —— 下次首次读写调序时又会从 txt 全导回来。
+--- 【为什么两个方向合成一个】mark / unmark 的「读文件 → 剥 BOM → 滤掉旧标记 → 重写」
+---   完全同构，只有「写不写标记」和「本来没有标记时是否落盘」两处差异。分成两份的代价
+---   是改一处忘一处 —— S150 的真机事故就是只加了写标记、忘了恢复时撤标记：
+---   /txdr 之后标记残留 ⇒ 导出保护把整份备份当「已作废」跳过，恢复后本该生效的
+---   「备份里的键必须都在库里」护栏一直没启用，备份被新快照静默抹掉。
 ---@param schema_id string
----@return boolean 标记是否写入成功（备份不存在时返回 false，此时也无需标记）
-local function mark_backup_cleared(schema_id)
+---@param ts integer|nil 时间戳；nil 表示删除标记
+---@return boolean 文件是否被改动（无备份、或删标记时本来就没有标记 ⇒ false）
+local function rewrite_cleared_marker(schema_id, ts)
     local filename = get_export_file_name(schema_id)
     if not filename then return false end
 
@@ -784,53 +809,19 @@ local function mark_backup_cleared(schema_id)
     file:close()
     if content:sub(1, 3) == "\xef\xbb\xbf" then content = content:sub(4) end
 
-    -- 去掉旧的 #/cleared 行，避免反复 /txqk 叠出一堆标记
-    local kept = {}
+    -- 滤掉旧的 #/cleared 行：反复 /txqk 不该叠出一堆标记；顺带看出「本来有没有」
+    local kept, had = {}, false
     for line in content:gmatch("[^\r\n]+") do
-        if not line:match("^#/cleared") then kept[#kept + 1] = line end
-    end
-
-    local out = io.open(filename, "wb")
-    if not out then return false end
-    out:write("\xef\xbb\xbf")
-    out:write(string.format("#/cleared\t%d\n", os.time()))
-    for _, line in ipairs(kept) do
-        out:write(line .. "\n")
-    end
-    out:close()
-    return true
-end
-
---- 撤掉备份文件头的「已作废」标记（/txdr 显式恢复成功后用）。
---- 【为什么必须有这一步 —— 2026-11-27 真机实测发现的洞】
----   /txqk 写 #/cleared ⇒ 之后 /txdr 恢复，标记却留在文件里。
----   而 export_to_file 的保护判据把 #/cleared 当成「这份备份已作废」整段跳过：
----   ⇒ 恢复之后本该「备份里的键必须都在库里」的护栏一直没生效。
----   真机复现：恢复后手动往备份塞一条库里没有的记录，/txdr + /txdc 全程无提示，
----   那条记录被新快照静默抹掉 —— 正是用户要求「备份要能合并恢复」时要防的事。
----   语义上也讲不通：用户刚刚显式恢复它，它就不再是「作废的备份」。
----@param schema_id string
----@return boolean 是否真的删掉了标记
-local function unmark_backup_cleared(schema_id)
-    local filename = get_export_file_name(schema_id)
-    if not filename then return false end
-
-    local file = io.open(filename, "rb")
-    if not file then return false end
-    local content = file:read("*a")
-    file:close()
-    if content:sub(1, 3) == "\xef\xbb\xbf" then content = content:sub(4) end
-
-    local kept, found = {}, false
-    for line in content:gmatch("[^\r\n]+") do
-        if line:match("^#/cleared") then found = true
+        if line:match("^#/cleared") then had = true
         else kept[#kept + 1] = line end
     end
-    if not found then return false end    -- 没有标记 ⇒ 不动文件，省一次写盘
+    -- 删标记且本来就没有 ⇒ 不动文件，省一次写盘
+    if not ts and not had then return false end
 
     local out = io.open(filename, "wb")
     if not out then return false end
     out:write("\xef\xbb\xbf")
+    if ts then out:write(string.format("#/cleared\t%d\n", ts)) end
     for _, line in ipairs(kept) do
         out:write(line .. "\n")
     end
@@ -904,7 +895,7 @@ local function clear_database(schema_id)
     _cleared_schemas[schema_id] = true  -- 本次会话阻止自动导入
     -- ★ 2026-11-27：再落一份持久标记到备份文件头。_cleared_schemas 只在本次进程有效，
     --   引擎重启后为空 ⇒ 旧实现会让「清空」在重启后自动复活。/txdr 仍可强制恢复。
-    mark_backup_cleared(schema_id)
+    rewrite_cleared_marker(schema_id, os.time())
     return records
 end
 
@@ -1894,9 +1885,8 @@ function F.func(input, env)
         local success, count = import_from_file(db, schema_id, true)
         if success then
             -- ★ 2026-11-27：恢复成功就把备份头上的 #/cleared 撤掉 —— 它刚被用户
-            --   显式恢复，不再是「作废的备份」；留着会让导出保护的判据整段跳过
-            --   （详见 unmark_backup_cleared 注释里的真机复现）。
-            unmark_backup_cleared(schema_id)
+            --   显式恢复，不再是「作废的备份」；留着会让导出保护的判据整段跳过。
+            rewrite_cleared_marker(schema_id, nil)
         end
         if success and count and count > 0 then
             yield(Candidate("import_db", 0, #context.input, "※ 成功导入 " .. count .. " 条数据", ""))
@@ -1970,24 +1960,16 @@ function F.func(input, env)
                 if content:sub(1, 3) == "\xef\xbb\xbf" then
                     content = content:sub(4)
                 end
-                -- 标记写在文件头（mark_backup_cleared 第一行），但这里不依赖行序：
-                -- 开头命中或任意行首命中都算。CRLF 下标记行是 "\r\n#/cleared"，查 "\n#/cleared" 同样命中。
-                if content:sub(1, 9) == "#/cleared" or content:find("\n#/cleared", 1, true) then
-                    void_backup = true
-                end
+                -- 作废判定与导出保护、自动导入同一判据（见 has_cleared 注释）
+                void_backup = has_cleared(content)
                 for line in content:gmatch("[^\r\n]+") do
                     -- ★ 2026-11-27：备份格式 v2 第一列是类型字母（M 手动 / A 自动）。
                     --   统计仍只覆盖手动调序 —— 自动调频是统计结果、不是用户的手动决定，
                     --   混进来会让同一个词在列表里出现两遍，且「〔备份〕」标记失去意义。
                     --   旧备份（v1）没有类型列，整行按手动处理。
-                    local body, is_auto = line, false
-                    if line:sub(1, 2) == BACKUP_KIND_MANUAL .. "\t" then
-                        body = line:sub(3)
-                    elseif line:sub(1, 2) == BACKUP_KIND_AUTO .. "\t" then
-                        is_auto = true
-                        body = line:sub(3)     -- ★ 2026-11-27：A 行也要剥掉类型列才能取到「码|词」
-                    end
-                    if is_auto then
+                    --   分类走 split_backup_line，与另两处读备份同源。
+                    local kind, body = split_backup_line(line)
+                    if kind == BACKUP_KIND_AUTO then
                         local key = string.match(body, "^(.-)\t")
                         if key and not auto_seen[key] then
                             auto_seen[key] = true
@@ -1997,7 +1979,7 @@ function F.func(input, env)
                                 auto_count = auto_count + 1
                             end
                         end
-                    elseif body:sub(1, 1) ~= "#" then
+                    elseif kind then
                         local key = string.match(body, "^(.-)\t")
                         if key then
                             local phrase = key:match("^.-|(.+)$")
@@ -2181,19 +2163,21 @@ function F.func(input, env)
 
                 mobile_round = nil
                 last_adjustment = nil
-            elseif last_adjustment and last_adjustment.code == code then
-                -- 兜底：功能模式（记录键是位置而非词）或没有整轮快照时，退回单步撤销。
-                -- ★ 2026-11-27 改判：旧实现是「写一条目标位置记录」把词挪回去 —— 位置看着回去了，
-                --   但库里留下一条「词→N」的手动记录，作用是把这个词永久钉在第 N 位：
-                --   S 过滤器的自动调频永远被 F 的手动记录覆盖，等于撤销顺手冻住了这个词
-                --   （用户实测：手动调过的 役畜 之后再连续上屏 4 次，纹丝不动）。
-                --   用户的诉求是「撤销 = 当作没调过」，所以这里删记录，让自动调频重新接管。
+            elseif is_func_mode and last_adjustment and last_adjustment.code == code then
+                -- 功能模式（数字 / 日期 / 符号）的撤销：这类候选的记录键是「位置-1」而不是词，
+                -- 无法按词删除，只能把记录改写成恢复后的目标位置（该模式本就以位置为键）。
+                -- ★ 2026-12-02 收窄：原条件是「不分模式都兜底」，但非功能模式下这条永远走不到 ——
+                --   last_adjustment 与 mobile_round 在同一个按键分支里创建、又在 fini 与非调序
+                --   路径里一起清空，真机探针（按 0 时打印两个标志）里「round=false 且 la=true」
+                --   一次都没出现。于是这里原先那段「还原旧记录 + force 同步备份」在非功能模式下
+                --   全是死代码（from_position / prev_to / prev_at 三个字段也只服务它），一并删掉。
+                --   ⚠ 不要因为它「看着像兜底」再把非功能模式加回来：那会把整轮撤销截成单词撤销。
                 -- ★ 起点用 origin_position（本轮第一次按键前的位置），不是最后一次按键前的位置：
                 --   连按 1、2、3 是一轮操作，按 0 应该一步回到原点，而不是只退一格。
                 local la = last_adjustment
                 last_adjustment = nil
 
-                local target = math.min(la.origin_position or la.from_position or 1, #candidates)
+                local target = math.min(la.origin_position or 1, #candidates)
                 if target < 1 then target = 1 end
                 for i, cand in ipairs(candidates) do
                     if cand.text == la.text then
@@ -2203,27 +2187,8 @@ function F.func(input, env)
                     end
                 end
 
-                if is_func_mode then
-                    -- 功能模式下记录键是「位置-1」而非词，无法按词删除，保持旧语义：
-                    -- 把记录改成恢复后的目标位置即可（该模式本就以位置为键）。
-                    local key = tostring(target - 1)
-                    save_adjustment(code, key, target, nil, schema_id)
-                else
-                    -- 还原到「本轮第一下按键之前」的记录：有旧记录就写回旧值，
-                    -- 没有就删掉。★ 必须用 last_adjustment 里存下的快照，
-                    --   不能用这里重新 get_adjustment 读到的值 —— 那时库里已经是
-                    --   本轮前几下按键写进去的新记录了（实测：连按 5、6 后按 0，
-                    --   读到的 prev 是 6，于是「撤销」把自己刚写的那条又写回去）。
-                    if la.prev_to then
-                        save_adjustment(code, la.text, la.prev_to, la.prev_at, schema_id)
-                    else
-                        save_adjustment(code, la.text, nil, nil, schema_id)
-                    end
-                    local db = get_user_db(schema_id)
-                    if db and db:loaded() then
-                        export_to_file(db, schema_id, true)
-                    end
-                end
+                local key = tostring(target - 1)
+                save_adjustment(code, key, target, nil, schema_id)
             end
         elseif pin_idx >= 1 and pin_idx < #candidates then
             -- 后移一位：基于当前列表位置（★ 2026-11-27 由前移改为后移）
@@ -2244,21 +2209,17 @@ function F.func(input, env)
             local key = is_func_mode and tostring(new_pos - 1) or moved.text
             -- ★ 起点只认本轮第一次：连按 1、2、3 时 last_adjustment 已经在，保留原 origin_position，
             --   否则每按一次都会把起点往后推一格，撤销就只能退一格（旧行为）。
-            -- ★ prev_to / prev_at 也必须取「本轮第一次按键之前」的库值：
-            --   同一轮里再次读取读到的已是自己刚写的新记录，撤销会把刚写的写回去。
+            --   功能模式的撤销只用它（见上面分支）；非功能模式走整轮快照 mobile_round。
             local same_round = last_adjustment and last_adjustment.code == code
                 and last_adjustment.text == moved.text
+            -- ★ prev 必须在「本轮第一次碰这个词」时读：同一轮里第二次读到的已是自己刚写的新记录，
+            --   拿它当旧值会让撤销把刚写的那条又写回去（真机实测过）。这个快照只喂整轮撤销。
             local prev = user_adjustment and user_adjustment[moved.text]
-            if same_round then
-                last_adjustment.from_position = last_adjustment.origin_position
-            else
+            if not same_round then
                 last_adjustment = {
                     code = code,
                     text = moved.text,
                     origin_position = pin_idx,
-                    from_position = pin_idx,
-                    prev_to = prev and prev.to_position or nil,
-                    prev_at = prev and prev.updated_at or nil,
                 }
             end
             -- 整轮快照：每个词只记「本轮之前」的库值 —— 只有第一次碰它时读到的才是旧值，
