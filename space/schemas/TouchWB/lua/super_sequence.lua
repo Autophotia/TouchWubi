@@ -23,7 +23,8 @@
 --
 -- 【移动端数字键】（Trime / Hamster 等，需启用下滑数字）
 --   数字键 1-9  后移对应序号的候选（例如 1 将第1候选后移一位、2 将第2候选后移一位）
---   数字键 0    撤销本次调序：位置回到本轮起点，并**删除**这次写下的记录
+--   数字键 0    撤销本次打码的全部手动调序：顺序回到第一眼看到的样子，
+--              并**删除**这次写下的记录（本轮之前已有记录的还原旧值）
 --               （本轮之前若已有旧记录则还原成旧值）。只对当前编码有效。
 --               ★ 撤销不是「往回调一格」：连按 1、2、3 算一轮，按 0 一步回到原点。
 --               ★ 必须真删而不是「写一条目标位置」：后者会把这个词永久钉在某个位置，
@@ -174,6 +175,15 @@ local pin_candidate_index = nil
 ---  origin_position：本轮**第一次**按键前的列表位置（撤销回这里，不是最后一步）
 ---  prev_to/prev_at：本轮开始前的库值快照；nil 表示本轮之前没有记录（撤销即删除）
 local last_adjustment = nil
+
+---@type table | nil 「本次打码」的调序快照，用于一次撤销回初始状态（移动端数字键）
+---  { code, snapshot = {text...}, touched = { [text] = {to, at} } }
+---  ★ 与 last_adjustment 的分工：last_adjustment 只记「最后一个词、最后一段连按」，
+---    按 0 只能退那一个词；用户实测「一次打码里压了两个词，按 0 只回来一个」——
+---    所以另存一份整轮快照：snapshot = 本次打码第一眼看到的顺序，
+---    touched = 本轮改过的每个词，及其在本轮之前的库值（撤销时逐个还原）。
+---  ★ 只在「同一编码、未上屏」期间有效；上屏、编码变化、非调序按键一律清空。
+local mobile_round = nil
 
 ---@type table<string, table> 移动端会话内候选顺序追踪 { [code] = {text1, text2, ...} }
 --- 避免 S 排序覆盖手动调序结果
@@ -1630,7 +1640,7 @@ function P.func(key_event, env)
             end
         end
 
-        -- 数字键 0：撤销上次调序（移动端下滑数字）
+        -- 数字键 0：撤销本次打码的全部手动调序（移动端下滑数字）
         -- ★ 由 1 改为 0：后移模型里 1 号位是最常用的键（后移第1候选），撤销让位。
         --   前移模型下 0 表示「前移第10候选」；改后移后「第10位再后移」无意义，正好腾出。
         if keycode == 0x30 then
@@ -1723,8 +1733,42 @@ function F.fini()
     in_pin_mode = false
     pin_candidate_index = nil
     last_adjustment = nil
+    mobile_round = nil
     mobile_candidate_order = {}
     current_schema_id = nil
+end
+
+--- 把候选列表按给定文本顺序重排（用于「一次撤销回初始状态」）。
+--- candidates 进来时已按 text 去重（F 里先做 phrase_count），所以文本可直接当键；
+--- 快照里出现了、当前列表却没有的词（候选流变化）不会凭空造出来；
+--- 当前列表有、快照里没有的词（新出现的候选）按原有相对顺序追加到末尾。
+---@param candidates table 候选数组（原地改写）
+---@param snapshot table 文本顺序数组
+local function restore_candidate_order(candidates, snapshot)
+    if not snapshot or #snapshot == 0 then return end
+
+    local by_text = {}
+    for _, cand in ipairs(candidates) do
+        by_text[cand.text] = cand
+    end
+
+    local out, used = {}, {}
+    for _, text in ipairs(snapshot) do
+        local cand = by_text[text]
+        if cand and not used[text] then
+            used[text] = true
+            out[#out + 1] = cand
+        end
+    end
+    for _, cand in ipairs(candidates) do
+        if not used[cand.text] then
+            used[cand.text] = true
+            out[#out + 1] = cand
+        end
+    end
+
+    for i = 1, #out do candidates[i] = out[i] end
+    for i = #candidates, #out + 1, -1 do candidates[i] = nil end
 end
 
 ---@param input Translation
@@ -2105,15 +2149,47 @@ function F.func(input, env)
 
         -- 执行数字键移动
         if pin_idx == 0 then
-            -- 撤销：把候选送回「本轮调序开始前」的位置，并把这次调序留下的记录**真删掉**。
-            -- ★ 2026-11-27 改判：旧实现是「写一条目标位置记录」把词挪回去 —— 位置看着回去了，
-            --   但库里留下一条「词→N」的手动记录，作用是把这个词永久钉在第 N 位：
-            --   S 过滤器的自动调频永远被 F 的手动记录覆盖，等于撤销顺手冻住了这个词
-            --   （用户实测：手动调过的 役畜 之后再连续上屏 4 次，纹丝不动）。
-            --   用户的诉求是「撤销 = 当作没调过」，所以这里删记录，让自动调频重新接管。
-            -- ★ 起点用 origin_position（本轮第一次按键前的位置），不是最后一次按键前的位置：
-            --   连按 1、2、3 是一轮操作，按 0 应该一步回到原点，而不是只退一格。
-            if last_adjustment and last_adjustment.code == code then
+            -- 撤销：把**本次打码期间压过的所有词**一步送回初始顺序，并删掉本轮留下的记录。
+            -- ★ 2026-12-02 改判（用户实测：一次打码里压了两个词，按 0 只回来一个）：
+            --   上一版撤销只覆盖「同一个词的连按」—— 真机复现：按 4 压 役畜、按 3 压 忘私，
+            --   按 0 后 忘私 回到第 3，役畜 仍在第 5，/txtj 还留着 1 条记录。
+            --   用户要的是「直接撤销到当次调序的初始状态」，所以改成按整轮快照重排。
+            local rnd = mobile_round
+            if rnd and rnd.code == code and not is_func_mode then
+                restore_candidate_order(candidates, rnd.snapshot)
+
+                local touched = 0
+                for text, prev in pairs(rnd.touched) do
+                    if prev.to then
+                        -- 本轮之前已有记录 ⇒ 还原旧值，不要把历史一起删掉
+                        save_adjustment(code, text, prev.to, prev.at, schema_id)
+                    else
+                        save_adjustment(code, text, nil, nil, schema_id)
+                    end
+                    touched = touched + 1
+                end
+
+                -- ★ 一次 force 同步即可：每个词各导一遍会重复写盘，且中途失败会留下半份备份。
+                --   不同步的后果是备份里仍留着这些键，下次 /txdc 被自己的保护判据拦下、
+                --   提示「先 /txdr」，而 /txdr 又把它们原样导回来 —— 撤销白做还锁进死循环。
+                if touched > 0 then
+                    local db = get_user_db(schema_id)
+                    if db and db:loaded() then
+                        export_to_file(db, schema_id, true)
+                    end
+                end
+
+                mobile_round = nil
+                last_adjustment = nil
+            elseif last_adjustment and last_adjustment.code == code then
+                -- 兜底：功能模式（记录键是位置而非词）或没有整轮快照时，退回单步撤销。
+                -- ★ 2026-11-27 改判：旧实现是「写一条目标位置记录」把词挪回去 —— 位置看着回去了，
+                --   但库里留下一条「词→N」的手动记录，作用是把这个词永久钉在第 N 位：
+                --   S 过滤器的自动调频永远被 F 的手动记录覆盖，等于撤销顺手冻住了这个词
+                --   （用户实测：手动调过的 役畜 之后再连续上屏 4 次，纹丝不动）。
+                --   用户的诉求是「撤销 = 当作没调过」，所以这里删记录，让自动调频重新接管。
+                -- ★ 起点用 origin_position（本轮第一次按键前的位置），不是最后一次按键前的位置：
+                --   连按 1、2、3 是一轮操作，按 0 应该一步回到原点，而不是只退一格。
                 local la = last_adjustment
                 last_adjustment = nil
 
@@ -2143,9 +2219,6 @@ function F.func(input, env)
                     else
                         save_adjustment(code, la.text, nil, nil, schema_id)
                     end
-                    -- ★ 删完必须同步备份（force 覆盖）：否则备份里仍有这个键，
-                    --   下次 /txdc 会被自己的保护判据拦下并提示「先 /txdr 导入」，
-                    --   而 /txdr 又会把它原样导回来 —— 撤销白做，还锁进死循环。
                     local db = get_user_db(schema_id)
                     if db and db:loaded() then
                         export_to_file(db, schema_id, true)
@@ -2157,6 +2230,14 @@ function F.func(input, env)
             --   数字键落到的就是「候选自己所在的那一格」，所以连按 1、2、3、4
             --   动的始终是同一个词，save_adjustment 写的是同一个键，覆盖后只剩 1 条。
             --   pin_idx == #candidates 时已是末位，再后移无处可去 ⇒ 不进入本分支，静默不动。
+            -- ★ 快照必须在 table.remove 之前抓：此刻 candidates 还是「本轮第一次按键前」的顺序。
+            --   抓晚了就是把已经压过的顺序当成初始状态，撤销等于没撤。
+            if not is_func_mode and (not mobile_round or mobile_round.code ~= code) then
+                local snap = {}
+                for _, cand in ipairs(candidates) do snap[#snap + 1] = cand.text end
+                mobile_round = { code = code, snapshot = snap, touched = {} }
+            end
+
             local moved = table.remove(candidates, pin_idx)
             local new_pos = pin_idx + 1
             table.insert(candidates, new_pos, moved)
@@ -2167,10 +2248,10 @@ function F.func(input, env)
             --   同一轮里再次读取读到的已是自己刚写的新记录，撤销会把刚写的写回去。
             local same_round = last_adjustment and last_adjustment.code == code
                 and last_adjustment.text == moved.text
+            local prev = user_adjustment and user_adjustment[moved.text]
             if same_round then
                 last_adjustment.from_position = last_adjustment.origin_position
             else
-                local prev = user_adjustment and user_adjustment[moved.text]
                 last_adjustment = {
                     code = code,
                     text = moved.text,
@@ -2178,6 +2259,14 @@ function F.func(input, env)
                     from_position = pin_idx,
                     prev_to = prev and prev.to_position or nil,
                     prev_at = prev and prev.updated_at or nil,
+                }
+            end
+            -- 整轮快照：每个词只记「本轮之前」的库值 —— 只有第一次碰它时读到的才是旧值，
+            -- 同一词第二次按键读到的已经是自己刚写的新记录，不能再覆盖快照。
+            if mobile_round and mobile_round.code == code and not mobile_round.touched[moved.text] then
+                mobile_round.touched[moved.text] = {
+                    to = prev and prev.to_position or nil,
+                    at = prev and prev.updated_at or nil,
                 }
             end
             save_adjustment(code, key, new_pos, nil, schema_id)
@@ -2197,8 +2286,11 @@ function F.func(input, env)
 
     -- 非调序路径：常规候选输出，需应用数据库记录
     -- 清除移动端会话状态（编码变化或上屏后撤销不应再有效）
+    -- ★ mobile_round 一并清：它代表「本次打码」的初始顺序，编码变了或已上屏就不再适用，
+    --   否则下一次打同一个码按 0 会把上一轮的旧顺序套回来。
     mobile_candidate_order = {}
     last_adjustment = nil
+    mobile_round = nil
 
     local adjust_code = extract_adjustment_code(context)
     local user_adjustment = get_adjustment(adjust_code, schema_id)
